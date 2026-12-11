@@ -16,8 +16,10 @@ internal sealed class WaylandBackend(
   IFileSystem fileSystem,
   RestoreTokenStore restoreTokens) : ComputerUseBackendBase
 {
+  private const uint CursorModeEmbedded = 2;
   private const uint DeviceTypeKeyboardAndPointer = 3;
   private const uint PersistModeRestoreToken = 2;
+  private const uint SourceTypesScreen = 1;
 
   private readonly IFileSystem _fileSystem = fileSystem;
   private readonly SemaphoreSlim _gate = new(1, 1);
@@ -265,6 +267,8 @@ internal sealed class WaylandBackend(
 
   public override async Task<PermissionStatus> RequestPermissionsAsync(CancellationToken cancellationToken = default)
   {
+    List<string> failures = [];
+
     PermissionState input;
 
     try
@@ -274,8 +278,9 @@ internal sealed class WaylandBackend(
     }
     catch (Exception ex) when (ex is not OperationCanceledException)
     {
-      _logger.LogWarning(ex, "RemoteDesktop session establishment failed during request_permissions.");
-      input = PermissionState.NotGranted;
+      _logger.LogError(ex, "RemoteDesktop session establishment failed during request_permissions.");
+      input = PermissionState.Unknown;
+      failures.Add($"RemoteDesktop {ex.GetType().Name}: {ex.Message}");
     }
 
     PermissionState capture;
@@ -288,15 +293,16 @@ internal sealed class WaylandBackend(
     }
     catch (Exception ex) when (ex is not OperationCanceledException)
     {
-      _logger.LogWarning(ex, "Portal screenshot failed during request_permissions.");
-      capture = PermissionState.NotGranted;
+      _logger.LogError(ex, "Portal screenshot failed during request_permissions.");
+      capture = PermissionState.Unknown;
+      failures.Add($"Screenshot {ex.GetType().Name}: {ex.Message}");
     }
 
-    return new PermissionStatus(
-      BackendName,
-      capture,
-      input,
-      "Portal grants persist per application. The RemoteDesktop restore token was saved on success; the Screenshot portal has no restore token and may re-prompt depending on the portal implementation.");
+    var details = failures.Count > 0
+      ? string.Join(" / ", failures)
+      : "Portal grants persist per application. The RemoteDesktop restore token was saved on success; the Screenshot portal has no restore token and may re-prompt depending on the portal implementation.";
+
+    return new PermissionStatus(BackendName, capture, input, details);
   }
 
   public override async Task ScrollAsync(ScreenPoint point, int verticalClicks, int horizontalClicks, CancellationToken cancellationToken = default)
@@ -389,6 +395,42 @@ internal sealed class WaylandBackend(
     _gate.Dispose();
   }
 
+  // Tmds.DBus 0.95 decodes a{sv} into either a generic or a non-generic dictionary depending on the
+  // target type, and a struct into a ValueTuple or an array, so every shape has to be accepted here.
+  private static IDictionary<string, object?>? AsProperties(object? value)
+  {
+    switch (value)
+    {
+      case IDictionary<string, object> objects:
+        {
+          var result = new Dictionary<string, object?>(objects.Count);
+
+          foreach (var pair in objects)
+          {
+            result[pair.Key] = pair.Value;
+          }
+
+          return result;
+        }
+      case IDictionary dictionary:
+        {
+          var result = new Dictionary<string, object?>();
+
+          foreach (DictionaryEntry entry in dictionary)
+          {
+            if (entry.Key is string key)
+            {
+              result[key] = entry.Value;
+            }
+          }
+
+          return result;
+        }
+      default:
+        return null;
+    }
+  }
+
   private static DisplayLayout BuildLayoutFromStreams(List<PortalStream> streams)
   {
     var displays = new List<DisplayInfo>();
@@ -413,9 +455,28 @@ internal sealed class WaylandBackend(
     return new DisplayLayout(displays);
   }
 
+  // An empty stream list is almost always a decode-shape miss, so the failure names the decoded types.
+  private static string DescribeFirstStream(IEnumerable entries)
+  {
+    foreach (var entry in entries)
+    {
+      if (!TryReadStream(entry, out _, out var properties))
+      {
+        return $"unreadable {entry?.GetType().Name ?? "null"}";
+      }
+
+      return properties is null
+        ? "no properties"
+        : string.Join(", ", properties.Select(pair => $"{pair.Key}={pair.Value?.GetType().Name ?? "null"}"));
+    }
+
+    return "no entries";
+  }
+
   private static Dictionary<string, object> EmptyOptions() => new();
 
-  private static object? GetValue(IDictionary<string, object>? dict, string key)  {
+  private static object? GetValue<T>(IDictionary<string, T>? dict, string key)
+  {
     if (dict is null)
     {
       return null;
@@ -428,41 +489,20 @@ internal sealed class WaylandBackend(
   {
     var streams = new List<PortalStream>();
 
-    if (!results.TryGetValue("streams", out var streamsObject) || streamsObject is not IEnumerable enumerable)
+    if (GetValue(results, "streams") is not IEnumerable enumerable)
     {
       return streams;
     }
 
     foreach (var entry in enumerable)
     {
-      uint streamId;
-      IDictionary<string, object>? props;
-
-      if (entry is ValueTuple<uint, IDictionary<string, object>> tuple)
+      if (!TryReadStream(entry, out var streamId, out var properties))
       {
-        streamId = tuple.Item1;
-        props = tuple.Item2;
-      }
-      else if (entry is IDictionary dict && dict.Contains(0) && dict.Contains(1))
-      {
-        streamId = Convert.ToUInt32(dict[0]);
-        props = dict[1] as IDictionary<string, object>;
-      }
-      else
-      {
-        var fields = entry?.GetType()?.GetFields() ?? [];
-
-        if (fields.Length < 2)
-        {
-          continue;
-        }
-
-        streamId = Convert.ToUInt32(fields[0].GetValue(entry));
-        props = fields[1].GetValue(entry) as IDictionary<string, object>;
+        continue;
       }
 
-      var (x, y) = ReadIntPair(props, "position");
-      var (width, height) = ReadIntPair(props, "size");
+      var (x, y) = ReadIntPair(properties, "position");
+      var (width, height) = ReadIntPair(properties, "size");
 
       if (width <= 0 || height <= 0)
       {
@@ -507,9 +547,26 @@ internal sealed class WaylandBackend(
     return best;
   }
 
-  private static (int X, int Y) ReadIntPair(IDictionary<string, object>? props, string key)
+  private static (int X, int Y) ReadIntPair(IDictionary<string, object?>? props, string key)
   {
-    if (GetValue(props, key) is not IEnumerable enumerable)
+    var value = GetValue(props, key);
+
+    // A D-Bus struct such as ii decodes to a ValueTuple, which is a struct and not IEnumerable.
+    var fields = value?.GetType().GetFields() ?? [];
+
+    if (fields.Length == 2)
+    {
+      try
+      {
+        return (Convert.ToInt32(fields[0].GetValue(value)), Convert.ToInt32(fields[1].GetValue(value)));
+      }
+      catch (Exception)
+      {
+        return (0, 0);
+      }
+    }
+
+    if (value is not IEnumerable enumerable)
     {
       return (0, 0);
     }
@@ -551,6 +608,43 @@ internal sealed class WaylandBackend(
         Scale = 1,
       },
     ]);
+
+  private static bool TryReadStream(object? entry, out uint streamId, out IDictionary<string, object?>? properties)
+  {
+    streamId = 0;
+    properties = null;
+
+    object? id;
+    object? props;
+
+    switch (entry)
+    {
+      case IDictionary keyed when keyed.Contains(0) && keyed.Contains(1):
+        id = keyed[0];
+        props = keyed[1];
+        break;
+      case IList list when list.Count >= 2:
+        id = list[0];
+        props = list[1];
+        break;
+      default:
+        var fields = entry?.GetType().GetFields() ?? [];
+
+        if (fields.Length < 2)
+        {
+          return false;
+        }
+
+        id = fields[0].GetValue(entry);
+        props = fields[1].GetValue(entry);
+        break;
+    }
+
+    streamId = Convert.ToUInt32(id);
+    properties = AsProperties(props);
+
+    return properties is not null;
+  }
 
   /// <summary>Establishes (or returns the existing) RemoteDesktop session, prompting once.</summary>
   private async Task<ObjectPath> EnsureSessionAsync(CancellationToken cancellationToken)
@@ -657,7 +751,33 @@ internal sealed class WaylandBackend(
         : new InvalidOperationException($"RemoteDesktop SelectDevices failed with response code {selectResponse}.");
     }
 
-    // 3) Start (may re-prompt unless the token persists the grant)
+    // 3) SelectSources on the ScreenCast interface. Start reports streams only for selected
+    // sources, and absolute pointer motion needs a stream id.
+    var sourcesToken = _portal.NextHandleToken();
+    var screenCastProxy = _portal.CreateProxy<IScreenCast>(XdgPortalConnection.PortalObjectPath);
+
+    var (sourcesResponse, _) = await _portal.RequestAsync(
+      sourcesToken,
+      () => screenCastProxy.SelectSourcesAsync(new ObjectPath(sessionHandle), new Dictionary<string, object>
+      {
+        ["handle_token"] = sourcesToken,
+        ["types"] = SourceTypesScreen,
+        ["multiple"] = true,
+        ["cursor_mode"] = CursorModeEmbedded,
+      }),
+      cancellationToken: cancellationToken);
+
+    if (sourcesResponse == 1)
+    {
+      throw new InvalidOperationException("The source selection prompt was dismissed or cancelled by the user.");
+    }
+
+    if (sourcesResponse != 0)
+    {
+      throw new InvalidOperationException($"RemoteDesktop SelectSources failed with response code {sourcesResponse}.");
+    }
+
+    // 4) Start (may re-prompt unless the token persists the grant)
     var startToken = _portal.NextHandleToken();
 
     var (startResponse, startResults) = await _portal.RequestAsync(
@@ -687,7 +807,14 @@ internal sealed class WaylandBackend(
 
     if (streams.Count == 0)
     {
-      throw new InvalidOperationException("RemoteDesktop Start succeeded but reported no streams; cannot map coordinates.");
+      var decoded = GetValue(startResults, "streams");
+
+      var detail = decoded is IEnumerable decodedEnumerable
+        ? $"{decodedEnumerable.Cast<object?>().Count()} entries of type {decoded.GetType()}, first entry properties: {DescribeFirstStream(decodedEnumerable)}"
+        : $"decoded to {decoded?.GetType().ToString() ?? "null"}";
+
+      throw new InvalidOperationException(
+        $"RemoteDesktop Start succeeded but reported no streams; cannot map coordinates. streams {detail}.");
     }
 
     // Publish streams before the handle under the state lock: readers take the
