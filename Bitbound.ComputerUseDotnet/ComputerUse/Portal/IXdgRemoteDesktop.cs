@@ -7,7 +7,7 @@ namespace Bitbound.ComputerUseDotnet.ComputerUse.Portal;
 /// Coordinates for absolute motion are normalized (0..1) within a stream.
 /// </summary>
 [DBusInterface("org.freedesktop.portal.RemoteDesktop")]
-internal interface IXdgRemoteDesktop : IDBusObject
+public interface IXdgRemoteDesktop : IDBusObject
 {
   Task<ObjectPath> CreateSessionAsync(IDictionary<string, object> options);
   Task NotifyKeyboardKeycodeAsync(ObjectPath sessionHandle, IDictionary<string, object> options, uint keycode, uint state);
