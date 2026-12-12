@@ -111,7 +111,7 @@ dotnet build ComputerUseMcp.slnx
 dotnet run --project Bitbound.ComputerUseDotnet.Tests
 ```
 
-`publish-local.ps1` packs the tool into `.\artifacts` and prints an install command with a local source. Publishing to NuGet is a **manual** action: run the *Publish NuGet Package* workflow via **workflow_dispatch** (the `prerelease` input selects `-dev` vs. release packaging). CI on push/PR only builds and tests.
+`publish-local.ps1` packs the tool to the local feed and prints an install command with a local source, which is the prerelease path. Publishing to NuGet is a **manual** action: run the *Publish NuGet Package* workflow via **workflow_dispatch**. The *Run Tests* workflow builds and tests on every push and PR to `main`.
 
 ## Repository layout
 
