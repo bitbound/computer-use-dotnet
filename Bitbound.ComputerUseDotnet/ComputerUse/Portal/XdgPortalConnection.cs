@@ -60,6 +60,8 @@ internal sealed class XdgPortalConnection(ILogger logger) : IDisposable
     }
   }
 
+  // Tmds.DBus emits the proxy type into its own assembly, so T must be public. An internal T
+  // throws TypeLoadException here and poisons the emitted assembly for every later call.
   public T CreateProxy<T>(string objectPath)
     where T : IDBusObject
   {

@@ -4,7 +4,7 @@ namespace Bitbound.ComputerUseDotnet.ComputerUse.Portal;
 
 /// <summary>org.freedesktop.portal.Request: a portal request completes via the Response signal.</summary>
 [DBusInterface("org.freedesktop.portal.Request")]
-internal interface IXdgRequest : IDBusObject
+public interface IXdgRequest : IDBusObject
 {
   Task CloseAsync();
 

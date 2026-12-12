@@ -90,6 +90,7 @@ A `take_screenshot` of a single display is a crop of that desktop, so its fracti
 ### Wayland notes
 
 - Input uses `org.freedesktop.portal.RemoteDesktop` (keyboard + pointer, persist mode *restore token*). The token is saved to `~/.config/computer-use-dotnet/wayland-remotedesktop-restore-token` (owner-only `0600`), so later launches skip the prompt. A stale token is discarded automatically and the session is re-established with a fresh prompt.
+- Screen sources are selected through `org.freedesktop.portal.ScreenCast` `SelectSources` on the same session handle, because RemoteDesktop exposes no `SelectSources` of its own. `Start` only reports the streams that carry the stream id and geometry absolute pointer motion needs, so Plasma asks which screen to share on first use and remembers the choice with the restore token.
 - Capture uses `org.freedesktop.portal.Screenshot`. This portal has **no** restore-token concept; depending on portal implementation you may be re-prompted for screenshots.
 - `get_cursor_position` is unavailable (the RemoteDesktop portal exposes no cursor query).
 - The input session auto-initializes on the first input call; screenshots work before the input grant using screenshot dimensions.
